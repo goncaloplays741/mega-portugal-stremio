@@ -13,20 +13,19 @@ import sys
 import json
 import time
 import re
-from urllib.parse import urlparse, parse_qs, urlencode, quote, unquote
+from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from lib import tmdb, m3u
-from lib.common import log, get_setting_text, set_setting
-
 try:
     from flask import Flask, jsonify, request, Response, redirect
-    import requests as req_lib
 except ImportError:
-    log('Dependencias necessarias: flask, requests')
-    log('Instale com: pip install flask requests')
+    print('ERRO: flask nao instalado. Corre: pip install flask requests')
     sys.exit(1)
+
+from lib import tmdb, m3u
+from lib.common import log, DEFAULT_USER_AGENT, make_session
+from lib.extra_blueprint import extra as extra_blueprint
 
 app = Flask(__name__)
 
@@ -436,22 +435,27 @@ def _stream_tv(item_id):
     m3u8_url = ch.get('url_m3u8') or raw_url
     ts_url = m3u.convert_to_ts(raw_url)
 
-    urls_to_try = [
-        ('Mega Portugal', m3u8_url),
-        ('Mega Portugal (Original)', raw_url),
-        ('Mega Portugal (TS)', ts_url),
+    from urllib.parse import quote as q_enc
+    proxy_base = request.host_url.rstrip('/') + '/proxy/?url='
+
+    urls_config = [
+        ('Mega Portugal', m3u8_url, False),
+        ('Mega Portugal (Proxy)', m3u8_url, True),
+        ('Mega Portugal TS', ts_url, False),
+        ('Mega Portugal TS (Proxy)', ts_url, True),
     ]
 
-    for name, url in urls_to_try:
+    for name, url, use_proxy in urls_config:
         if not url or url in seen_urls:
             continue
         seen_urls.add(url)
+        final_url = proxy_base + q_enc(url, safe='') if use_proxy else url
         streams.append({
             'name': name,
             'description': ch['name'],
-            'url': url,
+            'url': final_url,
             'behaviorHints': {
-                'notWebReady': False,
+                'notWebReady': use_proxy,
                 'bingeGroup': 'tv_live_{}'.format(_slugify(ch['group'])),
             },
         })
@@ -464,6 +468,59 @@ def _stream_tv(item_id):
         })
 
     return jsonify({'streams': streams})
+
+
+# ─── Proxy ───────────────────────────────────────────────────────────────────
+
+_PROXY_SESSION = make_session()
+_PROXY_HEADERS = {
+    'User-Agent': DEFAULT_USER_AGENT,
+    'Referer': 'https://oneplayhd.com/',
+    'Origin': 'https://oneplayhd.com',
+}
+
+
+@app.route('/proxy/')
+def proxy_stream():
+    url = request.args.get('url', '')
+    if not url:
+        return 'Missing url', 400
+
+    try:
+        resp = _PROXY_SESSION.get(url, headers=_PROXY_HEADERS, timeout=15, stream=True)
+        if resp.status_code != 200:
+            return 'Stream error: {}'.format(resp.status_code), resp.status_code
+
+        content_type = resp.headers.get('Content-Type', '').lower()
+
+        if 'm3u8' in content_type or 'application/vnd.apple.mpegurl' in content_type or url.endswith('.m3u8'):
+            body = resp.text
+            base_url = url.rsplit('/', 1)[0] + '/'
+            import re as rx
+
+            def rewrite_seg(m):
+                seg_url = m.group(1)
+                if seg_url.startswith('http'):
+                    full = seg_url
+                else:
+                    full = (base_url + seg_url.lstrip('/'))
+                return m.group(0).replace(seg_url, '/proxy/?url=' + quote(full, safe=''))
+
+            body = rx.sub(r'(https?://[^\s#]+|(?:/(?:[^\s#/]+/)*)?[^\s#]+\.(?:ts|m3u8|aac|mp4|m4s)(?:[?#][^\s]*)?)', rewrite_seg, body)
+            return Response(body, content_type='application/vnd.apple.mpegurl; charset=utf-8')
+
+        def generate():
+            for chunk in resp.iter_content(chunk_size=65536):
+                if chunk:
+                    yield chunk
+
+        return Response(generate(), content_type=content_type)
+    except Exception as exc:
+        log('Proxy error: {}'.format(exc))
+        return 'Proxy error', 502
+
+
+app.register_blueprint(extra_blueprint)
 
 
 # ─── Health ──────────────────────────────────────────────────────────────────
